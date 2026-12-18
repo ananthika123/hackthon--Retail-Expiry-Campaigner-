@@ -7,8 +7,11 @@ import streamlit as st
 from agent import enrich_inventory_with_expiry, run_campaign_agent
 from data_handler import (
     datasets_ready,
+    get_active_dataset_id,
+    list_saved_datasets,
     load_data,
     save_uploaded_datasets,
+    switch_active_dataset,
     update_campaign_status,
     validate_and_prepare_customer_csv,
     validate_and_prepare_inventory_csv
@@ -91,6 +94,25 @@ def compute_campaign_metrics(history_df):
     }
 
 
+def add_offer_display_column(df):
+    """Format either discount percentage or bonus loyalty points for display."""
+    out = df.copy()
+    if "bonus_points" not in out.columns:
+        out["bonus_points"] = 0
+
+    def _fmt(row):
+        disc = int(round(float(row.get("discount_percentage", 0) or 0)))
+        pts = int(round(float(row.get("bonus_points", 0) or 0)))
+        if disc > 0:
+            return f"{disc}% off"
+        if pts > 0:
+            return f"{pts} pts"
+        return "No reward"
+
+    out["offer"] = out.apply(_fmt, axis=1)
+    return out
+
+
 def render_strategy_summary(history_df):
     """Show campaign totals grouped by strategy."""
     if history_df.empty:
@@ -108,6 +130,7 @@ def render_strategy_summary(history_df):
     summary = active.groupby("selected_strategy", as_index=False).agg(
         Campaigns=("campaign_id", "count"),
         Average_Discount=("discount_percentage", "mean"),
+        Total_Bonus_Points=("bonus_points", "sum"),
         Estimated_Revenue=("estimated_revenue", "sum"),
         Estimated_Profit=("expected_profit", "sum")
     )
@@ -126,6 +149,9 @@ def render_campaign_details(campaign_df, limit=12):
         return
 
     for _, row in campaign_df.iloc[::-1].head(limit).iterrows():
+        pts = int(round(float(row.get("bonus_points", 0) or 0)))
+        disc = int(round(float(row.get("discount_percentage", 0) or 0)))
+        offer_label = f"{disc}% off" if disc > 0 else (f"{pts} bonus pts" if pts > 0 else "No reward")
         with st.container(border=True):
             st.write(
                 f"**{row['campaign_id']} — {row['customer_name']} → "
@@ -134,7 +160,7 @@ def render_campaign_details(campaign_df, limit=12):
             st.write(
                 f"Urgency: {row['expiry_urgency']} | "
                 f"Strategy: {row['selected_strategy']} | "
-                f"Discount: {row['discount_percentage']}%"
+                f"Offer: {offer_label}"
             )
             st.write(
                 f"Price: ₹{row['original_price']:.2f} → "
@@ -181,8 +207,36 @@ def page_upload_files(inventory_df, customers_df):
     if datasets_ready():
         st.info(
             f"Current data: {len(inventory_df)} products and "
-            f"{len(customers_df)} customers. Upload both files to replace them."
+            f"{len(customers_df)} customers. Upload both files to switch to a new dataset."
         )
+        saved_datasets = list_saved_datasets()
+        if len(saved_datasets) > 1:
+            active_id = get_active_dataset_id()
+            labels_map = {
+                f"{item['label']} ({item['products']} products, {item['customers']} customers)": item["dataset_id"]
+                for item in saved_datasets
+            }
+            options = list(labels_map.keys())
+            default_idx = next(
+                (i for i, lbl in enumerate(options) if labels_map[lbl] == active_id),
+                0
+            )
+            sw_col1, sw_col2 = st.columns([3, 1])
+            chosen_label = sw_col1.selectbox(
+                "Switch Previously Uploaded Dataset",
+                options,
+                index=default_idx,
+                key="dataset_switcher"
+            )
+            sw_col2.write("")
+            sw_col2.write("")
+            if sw_col2.button("Load Dataset", key="load_saved_dataset_btn", width="stretch"):
+                target_id = labels_map[chosen_label]
+                if switch_active_dataset(target_id):
+                    st.session_state["current_page"] = "Dashboard"
+                    st.session_state["upload_success_msg"] = "Switched active dataset and loaded its saved campaign history."
+                    st.session_state.pop("last_run_result", None)
+                    st.rerun()
     else:
         st.info(
             "Welcome! Upload both your Inventory CSV and Customer CSV "
@@ -227,7 +281,8 @@ def page_upload_files(inventory_df, customers_df):
         disabled=not both_valid,
         width="stretch"
     ):
-        save_uploaded_datasets(clean_inventory, clean_customers)
+        dataset_label = f"{inventory_file.name} + {customer_file.name}"
+        save_uploaded_datasets(clean_inventory, clean_customers, label=dataset_label)
         st.session_state["current_page"] = "Dashboard"
         st.session_state["upload_success_msg"] = "Both CSV files were saved successfully."
         st.session_state.pop("last_run_result", None)
@@ -252,11 +307,11 @@ def page_dashboard(inventory_df, customers_df, history_df):
         & (enriched["days_left"] <= 7)
     ]
 
-    # Count products with stock that expire within two days.
+    # Count products with stock that expire within one day (highly urgent).
     critical = enriched[
         (enriched["quantity"] > 0)
         & (enriched["days_left"] >= 0)
-        & (enriched["days_left"] <= 2)
+        & (enriched["days_left"] <= 1)
     ]
 
     metrics = compute_campaign_metrics(history_df)
@@ -264,7 +319,7 @@ def page_dashboard(inventory_df, customers_df, history_df):
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Total Products", len(inventory_df))
     c2.metric("Nearing Expiry (≤7 days)", len(nearing))
-    c3.metric("Critical Expiry (≤2 days)", len(critical))
+    c3.metric("Highly Urgent (≤1 day)", len(critical))
     c4.metric("Total Customers", len(customers_df))
     c5.metric("Campaigns Generated", metrics["total"], f"{metrics['active']} active")
 
@@ -274,7 +329,7 @@ def page_dashboard(inventory_df, customers_df, history_df):
     with left:
         st.write("**Inventory Expiry Status**")
         counts = enriched["expiry_urgency"].value_counts().reindex(
-            ["Critical", "High", "Medium", "Low", "Expired"], fill_value=0
+            ["Highly Urgent", "High", "Medium", "Low", "Expired"], fill_value=0
         )
         st.bar_chart(counts, color="#16a34a")
 
@@ -310,7 +365,7 @@ def page_ai_agent():
         "Scan expiring stock, match customers, and choose suitable offers."
     )
 
-    col1, col2, col3 = st.columns(3)
+    col1, col2, col3, col4 = st.columns(4)
 
     expiry_days = col1.slider(
         "Expiry Window (days)", min_value=1, max_value=15, value=7
@@ -321,15 +376,18 @@ def page_ai_agent():
     traffic_level = col3.selectbox(
         "Current Store Traffic", ["Low", "Normal", "High"], index=0
     )
+    max_reward_cost = col4.number_input(
+        "Max Bonus Reward Cost (₹)", min_value=0.0, max_value=50.0, value=5.0, step=0.5
+    )
 
     st.caption(
         "Choose Low when the store has slow weekday traffic. "
-        "The agent will consider this while matching customers."
+        "Bonus loyalty points are offered only when reward cost stays within the configured limit."
     )
 
     if st.button("Generate Campaign", type="primary"):
         st.session_state["last_run_result"] = run_campaign_agent(
-            expiry_days, matches_per_product, traffic_level
+            expiry_days, matches_per_product, traffic_level, max_reward_cost
         )
         st.rerun()
 
@@ -347,17 +405,18 @@ def page_ai_agent():
 
     st.write(
         f"**Latest scan:** {result['expiry_window_days']} day(s) | "
-        f"**Store traffic:** {result['traffic_level']}"
+        f"**Store traffic:** {result['traffic_level']} | "
+        f"**Max reward cost:** ₹{result.get('max_reward_cost_limit', 5.0):.2f}"
     )
 
     if result["new_campaigns"]:
         st.subheader("Newly Generated Campaigns")
-        new_df = pd.DataFrame(result["new_campaigns"])
+        new_df = add_offer_display_column(pd.DataFrame(result["new_campaigns"]))
 
         columns = [
-            "customer_name", "product_name", "expiry_urgency",
-            "selected_strategy", "discount_percentage", "original_price",
-            "expected_selling_price", "expected_profit"
+            "product_name", "customer_name", "expiry_urgency",
+            "selected_strategy", "offer", "expected_selling_price",
+            "expected_profit", "campaign_message", "reason"
         ]
 
         st.dataframe(
@@ -420,14 +479,15 @@ def page_campaign_results(history_df):
         st.warning("No campaigns match these filters.")
         return
 
+    display_filtered = add_offer_display_column(filtered)
     columns = [
-        "campaign_id", "customer_name", "product_name", "expiry_urgency",
-        "selected_strategy", "discount_percentage", "original_price",
-        "expected_selling_price", "expected_profit", "status"
+        "campaign_id", "product_name", "customer_name", "expiry_urgency",
+        "selected_strategy", "offer", "expected_selling_price",
+        "expected_profit", "campaign_message", "reason", "status"
     ]
 
     st.dataframe(
-        filtered[columns].iloc[::-1],
+        display_filtered[columns].iloc[::-1],
         width="stretch",
         hide_index=True
     )
@@ -477,10 +537,10 @@ def page_reports(inventory_df, history_df, last_run_result):
     a, b, c = st.columns(3)
     a.metric("Products Nearing Expiry (≤7 days)", len(nearing_7_days))
     a.caption("Overall inventory count, not the latest agent scan.")
-    b.metric("Critical Products (≤2 days)", len(enriched[
+    b.metric("Highly Urgent (≤1 day)", len(enriched[
         (enriched["quantity"] > 0)
         & (enriched["days_left"] >= 0)
-        & (enriched["days_left"] <= 2)
+        & (enriched["days_left"] <= 1)
     ]))
     c.metric("Total Products", len(inventory_df))
 

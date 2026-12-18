@@ -1,6 +1,9 @@
-"""data_handler.py - Handles uploaded CSV files and campaign history."""
+"""data_handler.py - Handles uploaded CSV files and per-dataset campaign history."""
 
+import hashlib
+import json
 import os
+from datetime import datetime
 import pandas as pd
 
 # Find the folder that contains this Python file.
@@ -8,6 +11,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Set the paths for all project data files.
 DATA_DIR = os.path.join(BASE_DIR, "data")
+SAVED_DATASETS_DIR = os.path.join(DATA_DIR, "saved_datasets")
 INVENTORY_FILE = os.path.join(DATA_DIR, "inventory.csv")
 CUSTOMERS_FILE = os.path.join(DATA_DIR, "customers.csv")
 HISTORY_FILE = os.path.join(DATA_DIR, "campaign_history.csv")
@@ -24,19 +28,20 @@ CUSTOMER_COLUMNS = [
     "purchase_frequency", "loyalty_tier", "discount_sensitivity"
 ]
 
-# Required columns in the Campaign History CSV.
+# Required columns in the Campaign History CSV (includes dataset_id for isolation).
 HISTORY_COLUMNS = [
-    "campaign_id", "campaign_date", "product_id", "product_name",
-    "customer_id", "customer_name", "expiry_urgency", "selected_strategy",
-    "discount_percentage", "original_price", "cost_price",
-    "expected_selling_price", "expected_profit", "estimated_units",
-    "estimated_revenue", "reason", "campaign_message", "status"
+    "dataset_id", "campaign_id", "campaign_date", "product_id", "product_name",
+    "expiry_date", "customer_id", "customer_name", "expiry_urgency",
+    "selected_strategy", "discount_percentage", "bonus_points", "reward_cost",
+    "original_price", "cost_price", "expected_selling_price", "expected_profit",
+    "estimated_units", "estimated_revenue", "reason", "campaign_message", "status"
 ]
 
 
 def create_data_folder():
-    """Create the data folder if it is not already available."""
+    """Create the data and saved_datasets folders if not already available."""
     os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(SAVED_DATASETS_DIR, exist_ok=True)
 
 
 def datasets_ready():
@@ -45,10 +50,9 @@ def datasets_ready():
 
 
 def ensure_history_file_exists():
-    """Create an empty history file when there are no previous campaigns."""
+    """Create a valid campaign history CSV if it is missing or empty."""
     create_data_folder()
-
-    if not os.path.exists(HISTORY_FILE):
+    if not os.path.exists(HISTORY_FILE) or os.path.getsize(HISTORY_FILE) == 0:
         pd.DataFrame(columns=HISTORY_COLUMNS).to_csv(HISTORY_FILE, index=False)
 
 
@@ -62,11 +66,27 @@ def has_blank_values(series):
     return series.isna().any() or series.astype(str).str.strip().eq("").any()
 
 
-def load_data():
-    """Load the uploaded inventory, customers, and saved campaign history."""
-    ensure_history_file_exists()
+def get_dataset_id(inventory_df, customers_df):
+    """Generate a stable ID from normalized inventory and customer CSV content."""
+    if inventory_df is None or customers_df is None or inventory_df.empty or customers_df.empty:
+        return ""
 
-    # Load inventory and customers if their files exist.
+    inv = inventory_df.reindex(columns=INVENTORY_COLUMNS).copy()
+    cust = customers_df.reindex(columns=CUSTOMER_COLUMNS).copy()
+
+    inv["product_id"] = inv["product_id"].astype(str).str.strip()
+    cust["customer_id"] = cust["customer_id"].astype(str).str.strip()
+
+    inv = inv.sort_values("product_id").reset_index(drop=True)
+    cust = cust.sort_values("customer_id").reset_index(drop=True)
+
+    payload = inv.to_csv(index=False) + "\n---\n" + cust.to_csv(index=False)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+    return f"ds_{digest}"
+
+
+def _read_active_csv_pair():
+    """Read raw active inventory.csv and customers.csv without filtering history."""
     if os.path.exists(INVENTORY_FILE):
         inventory_df = pd.read_csv(INVENTORY_FILE)
     else:
@@ -77,41 +97,156 @@ def load_data():
     else:
         customers_df = pd.DataFrame(columns=CUSTOMER_COLUMNS)
 
-    # Load previous campaign records.
-    history_df = pd.read_csv(HISTORY_FILE)
+    return inventory_df, customers_df
 
-    # Add missing columns so older history files can still be read.
+
+def register_dataset_snapshot(inventory_df, customers_df, label=None):
+    """Save a reusable copy of a dataset pair under data/saved_datasets/<dataset_id>/."""
+    dataset_id = get_dataset_id(inventory_df, customers_df)
+    if not dataset_id:
+        return ""
+
+    create_data_folder()
+    ds_folder = os.path.join(SAVED_DATASETS_DIR, dataset_id)
+    os.makedirs(ds_folder, exist_ok=True)
+
+    inventory_df.to_csv(os.path.join(ds_folder, "inventory.csv"), index=False)
+    customers_df.to_csv(os.path.join(ds_folder, "customers.csv"), index=False)
+
+    meta_path = os.path.join(ds_folder, "meta.json")
+    existing_label = None
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                existing_label = json.load(fh).get("label")
+        except Exception:
+            existing_label = None
+
+    final_label = label or existing_label or f"Dataset {dataset_id[-6:]} ({len(inventory_df)} products, {len(customers_df)} customers)"
+    meta = {
+        "dataset_id": dataset_id,
+        "label": final_label,
+        "products": int(len(inventory_df)),
+        "customers": int(len(customers_df)),
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(meta_path, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+
+    return dataset_id
+
+
+def list_saved_datasets():
+    """Return metadata dicts for all previously uploaded datasets."""
+    create_data_folder()
+    entries = []
+    for name in sorted(os.listdir(SAVED_DATASETS_DIR)):
+        meta_path = os.path.join(SAVED_DATASETS_DIR, name, "meta.json")
+        inv_path = os.path.join(SAVED_DATASETS_DIR, name, "inventory.csv")
+        cust_path = os.path.join(SAVED_DATASETS_DIR, name, "customers.csv")
+        if os.path.exists(meta_path) and os.path.exists(inv_path) and os.path.exists(cust_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as fh:
+                    entries.append(json.load(fh))
+            except Exception:
+                pass
+    entries.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
+    return entries
+
+
+def switch_active_dataset(dataset_id):
+    """Load a previously saved dataset pair into the active CSV files without altering histories."""
+    ds_folder = os.path.join(SAVED_DATASETS_DIR, str(dataset_id))
+    inv_path = os.path.join(ds_folder, "inventory.csv")
+    cust_path = os.path.join(ds_folder, "customers.csv")
+    if not (os.path.exists(inv_path) and os.path.exists(cust_path)):
+        return False
+
+    inv_df = pd.read_csv(inv_path)
+    cust_df = pd.read_csv(cust_path)
+    inv_df.to_csv(INVENTORY_FILE, index=False)
+    cust_df.to_csv(CUSTOMERS_FILE, index=False)
+    return True
+
+
+def _load_full_history_df():
+    """Read the full campaign_history.csv across all datasets and normalize schema."""
+    ensure_history_file_exists()
+    try:
+        if os.path.getsize(HISTORY_FILE) > 0:
+            history_df = pd.read_csv(HISTORY_FILE)
+        else:
+            history_df = pd.DataFrame(columns=HISTORY_COLUMNS)
+    except pd.errors.EmptyDataError:
+        history_df = pd.DataFrame(columns=HISTORY_COLUMNS)
+
     for column in HISTORY_COLUMNS:
         if column not in history_df.columns:
             history_df[column] = ""
 
-    # Convert money and percentage columns into numbers.
+    history_df["dataset_id"] = history_df["dataset_id"].fillna("").astype(str).str.strip()
+
     number_columns = [
-        "discount_percentage", "original_price", "cost_price",
+        "discount_percentage", "reward_cost", "original_price", "cost_price",
         "expected_selling_price", "expected_profit", "estimated_revenue"
     ]
-
     for column in number_columns:
-        history_df[column] = pd.to_numeric(
-            history_df[column], errors="coerce"
-        ).fillna(0)
+        history_df[column] = pd.to_numeric(history_df[column], errors="coerce").fillna(0.0)
 
-    # Convert estimated units into whole numbers.
-    history_df["estimated_units"] = pd.to_numeric(
-        history_df["estimated_units"], errors="coerce"
-    ).fillna(1).astype(int)
+    for int_column, default_val in [("estimated_units", 1), ("bonus_points", 0)]:
+        history_df[int_column] = pd.to_numeric(
+            history_df[int_column], errors="coerce"
+        ).fillna(default_val).astype(int)
 
-    return inventory_df, customers_df, history_df[HISTORY_COLUMNS]
+    return history_df[HISTORY_COLUMNS]
 
 
-def get_next_campaign_number(history_df):
-    """Find the next campaign number, for example CMP-012."""
-    if history_df.empty:
+def _migrate_legacy_history(full_history_df, active_dataset_id):
+    """Assign any legacy rows missing dataset_id to the current dataset without losing history."""
+    if full_history_df.empty or not active_dataset_id:
+        return full_history_df
+
+    unassigned = full_history_df["dataset_id"].eq("")
+    if unassigned.any():
+        migrated = full_history_df.copy()
+        migrated.loc[unassigned, "dataset_id"] = active_dataset_id
+        migrated.to_csv(HISTORY_FILE, index=False)
+        return migrated
+
+    return full_history_df
+
+
+def get_active_dataset_id():
+    """Return the dataset_id of the currently active inventory and customer CSVs."""
+    inventory_df, customers_df = _read_active_csv_pair()
+    return get_dataset_id(inventory_df, customers_df)
+
+
+def load_data():
+    """Load active inventory, active customers, and ONLY that dataset's campaign history."""
+    ensure_history_file_exists()
+    inventory_df, customers_df = _read_active_csv_pair()
+    full_history_df = _load_full_history_df()
+
+    active_id = get_dataset_id(inventory_df, customers_df)
+    if active_id:
+        register_dataset_snapshot(inventory_df, customers_df)
+        full_history_df = _migrate_legacy_history(full_history_df, active_id)
+        dataset_history_df = full_history_df[full_history_df["dataset_id"] == active_id].copy()
+    else:
+        dataset_history_df = pd.DataFrame(columns=HISTORY_COLUMNS)
+
+    return inventory_df, customers_df, dataset_history_df[HISTORY_COLUMNS]
+
+
+def get_next_campaign_number(history_df=None):
+    """Find the next globally unique campaign number across all saved histories."""
+    full_history_df = _load_full_history_df()
+    if full_history_df.empty:
         return 1
 
     numbers = []
-
-    for campaign_id in history_df["campaign_id"].astype(str):
+    for campaign_id in full_history_df["campaign_id"].astype(str):
         if campaign_id.startswith("CMP-"):
             number = campaign_id.replace("CMP-", "")
             if number.isdigit():
@@ -121,29 +256,47 @@ def get_next_campaign_number(history_df):
 
 
 def save_campaign_records(new_records):
-    """Append new campaigns without deleting older campaign history."""
+    """Append new campaigns to the active dataset's history without altering other datasets."""
     if not new_records:
         return
 
-    _, _, old_history = load_data()
-    new_history = pd.DataFrame(new_records).reindex(columns=HISTORY_COLUMNS)
+    active_id = get_active_dataset_id()
+    full_history_df = _load_full_history_df()
+    full_history_df = _migrate_legacy_history(full_history_df, active_id)
 
-    # Keep old and new records together.
-    all_history = pd.concat([old_history, new_history], ignore_index=True)
+    tagged_records = []
+    for rec in new_records:
+        row = dict(rec)
+        row["dataset_id"] = row.get("dataset_id") or active_id
+        tagged_records.append(row)
+
+    new_history = pd.DataFrame(tagged_records).reindex(columns=HISTORY_COLUMNS)
+    all_history = pd.concat([full_history_df, new_history], ignore_index=True)
+
+    create_data_folder()
     all_history.to_csv(HISTORY_FILE, index=False)
 
 
 def update_campaign_status(campaign_id, new_status):
-    """Change the status of one saved campaign."""
-    _, _, history_df = load_data()
+    """Update status for one campaign belonging to the active dataset."""
+    active_id = get_active_dataset_id()
+    full_history_df = _load_full_history_df()
+    if full_history_df.empty:
+        return False
 
-    matching_rows = history_df["campaign_id"].astype(str) == str(campaign_id)
+    if active_id:
+        matching_rows = (
+            (full_history_df["campaign_id"].astype(str) == str(campaign_id))
+            & (full_history_df["dataset_id"].astype(str) == str(active_id))
+        )
+    else:
+        matching_rows = full_history_df["campaign_id"].astype(str) == str(campaign_id)
 
     if not matching_rows.any():
         return False
 
-    history_df.loc[matching_rows, "status"] = new_status
-    history_df.to_csv(HISTORY_FILE, index=False)
+    full_history_df.loc[matching_rows, "status"] = new_status
+    full_history_df.to_csv(HISTORY_FILE, index=False)
     return True
 
 
@@ -152,7 +305,6 @@ def validate_and_prepare_inventory_csv(uploaded_df):
     if uploaded_df is None or uploaded_df.empty:
         return None, "The Inventory CSV file is empty."
 
-    # Standardize the uploaded column names.
     df = uploaded_df.copy()
     df.columns = [clean_column_name(column) for column in df.columns]
 
@@ -160,23 +312,18 @@ def validate_and_prepare_inventory_csv(uploaded_df):
     if missing:
         return None, f"Missing Inventory columns: {', '.join(missing)}"
 
-    # Keep only the columns needed by this project.
     df = df[INVENTORY_COLUMNS].copy()
 
-    # Do not accept missing values in required columns.
     for column in INVENTORY_COLUMNS:
         if has_blank_values(df[column]):
             return None, f"Column '{column}' contains blank values."
 
-    # Clean text columns.
     for column in ["product_id", "product_name", "category"]:
         df[column] = df[column].astype(str).str.strip()
 
-    # Product IDs must be unique.
     if df["product_id"].duplicated().any():
         return None, "Duplicate Product_ID values found."
 
-    # Check that quantity and prices are numbers.
     for column in ["quantity", "price", "cost_price"]:
         df[column] = pd.to_numeric(df[column], errors="coerce")
 
@@ -192,7 +339,6 @@ def validate_and_prepare_inventory_csv(uploaded_df):
     if (df["cost_price"] > df["price"]).any():
         return None, "Cost_Price cannot be greater than Price."
 
-    # Check and standardize expiry dates.
     dates = pd.to_datetime(df["expiry_date"], errors="coerce")
     if dates.isna().any():
         return None, "Expiry_Date contains invalid date values."
@@ -210,11 +356,9 @@ def validate_and_prepare_customer_csv(uploaded_df):
     if uploaded_df is None or uploaded_df.empty:
         return None, "The Customer CSV file is empty."
 
-    # Standardize the uploaded column names.
     df = uploaded_df.copy()
     df.columns = [clean_column_name(column) for column in df.columns]
 
-    # Accept either Loyalty_Level or loyalty_tier.
     if "loyalty_tier" not in df.columns and "loyalty_level" in df.columns:
         df = df.rename(columns={"loyalty_level": "loyalty_tier"})
 
@@ -224,17 +368,14 @@ def validate_and_prepare_customer_csv(uploaded_df):
 
     df = df[CUSTOMER_COLUMNS].copy()
 
-    # Check for blank values and remove extra spaces.
     for column in CUSTOMER_COLUMNS:
         if has_blank_values(df[column]):
             return None, f"Column '{column}' contains blank values."
         df[column] = df[column].astype(str).str.strip()
 
-    # Customer IDs must be unique.
     if df["customer_id"].duplicated().any():
         return None, "Duplicate Customer_ID values found."
 
-    # Make customer preference values consistent.
     df["purchase_frequency"] = df["purchase_frequency"].str.title()
     df["loyalty_tier"] = df["loyalty_tier"].str.title()
     df["discount_sensitivity"] = df["discount_sensitivity"].str.title()
@@ -245,7 +386,6 @@ def validate_and_prepare_customer_csv(uploaded_df):
         "discount_sensitivity": ["High", "Medium", "Low"]
     }
 
-    # Reject values that are not in the allowed lists.
     for column, allowed in allowed_values.items():
         if not df[column].isin(allowed).all():
             return None, f"Invalid value in {column}. Allowed values: {', '.join(allowed)}."
@@ -253,12 +393,22 @@ def validate_and_prepare_customer_csv(uploaded_df):
     return df, None
 
 
-def save_uploaded_datasets(clean_inventory_df, clean_customers_df):
-    """Save both validated files and keep the old campaign history."""
+def save_uploaded_datasets(clean_inventory_df, clean_customers_df, label=None):
+    """
+    Preserve any previous dataset + legacy history first, then save the newly
+    uploaded files as active CSVs and register their snapshot.
+    """
     create_data_folder()
+    ensure_history_file_exists()
+
+    # Preserve existing active dataset and migrate any legacy history before switching.
+    if datasets_ready():
+        prev_inv, prev_cust = _read_active_csv_pair()
+        prev_id = register_dataset_snapshot(prev_inv, prev_cust)
+        if prev_id:
+            full_hist = _load_full_history_df()
+            _migrate_legacy_history(full_hist, prev_id)
 
     clean_inventory_df.to_csv(INVENTORY_FILE, index=False)
     clean_customers_df.to_csv(CUSTOMERS_FILE, index=False)
-
-    # This creates history only if it does not already exist.
-    ensure_history_file_exists()
+    return register_dataset_snapshot(clean_inventory_df, clean_customers_df, label=label)

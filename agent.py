@@ -1,4 +1,4 @@
-"""agent.py - Finds expiring products and creates suitable campaigns."""
+"""agent.py - Finds expiring products and creates profit-safe campaigns."""
 
 from datetime import date
 import pandas as pd
@@ -10,6 +10,9 @@ from data_handler import (
     save_campaign_records
 )
 
+# Estimated cost to the store for each bonus loyalty point (in ₹).
+LOYALTY_POINT_COST = 0.25
+
 
 def calculate_days_to_expiry(expiry_date_value):
     """Calculate how many days remain before a product expires."""
@@ -18,12 +21,12 @@ def calculate_days_to_expiry(expiry_date_value):
 
 
 def get_expiry_urgency(days_left):
-    """Give each product an urgency label."""
+    """Assign an urgency label; items expiring within 1 day are Highly Urgent."""
     if days_left < 0:
         return "Expired"
-    if days_left <= 2:
-        return "Critical"
-    if days_left <= 5:
+    if days_left <= 1:
+        return "Highly Urgent"
+    if days_left <= 4:
         return "High"
     if days_left <= 7:
         return "Medium"
@@ -39,26 +42,25 @@ def enrich_inventory_with_expiry(inventory_df):
 
 
 def scan_inventory(inventory_df, expiry_window_days):
-    """Find products in stock that expire within the selected number of days."""
+    """Find products in stock that expire within the selected expiry window."""
     enriched = enrich_inventory_with_expiry(inventory_df)
 
-    # Ignore products with no stock, expired products, and products outside the window.
+    # Exclude out-of-stock items, already expired items, and items outside the window.
     expiring = enriched[
         (enriched["quantity"] > 0)
         & (enriched["days_left"] >= 0)
         & (enriched["days_left"] <= expiry_window_days)
     ].copy()
 
-    # Show the products with the nearest expiry dates first.
+    # Process the most urgent and highest-stock items first.
     expiring = expiring.sort_values(
         by=["days_left", "quantity"], ascending=[True, False]
     )
-
     return expiring.to_dict("records")
 
 
 def calculate_customer_match_score(product, customer, traffic_level):
-    """Give customers a simple score based on their shopping details."""
+    """Score customers by purchase frequency, loyalty, sensitivity, and urgency."""
     frequency_points = {"High": 4, "Medium": 3, "Low": 2}
     loyalty_points = {"Platinum": 4, "Gold": 3, "Silver": 2, "Bronze": 1}
     sensitivity_points = {"High": 5, "Medium": 3, "Low": 1}
@@ -69,17 +71,14 @@ def calculate_customer_match_score(product, customer, traffic_level):
         + sensitivity_points.get(customer["discount_sensitivity"], 1)
     )
 
-    # During low traffic, give a little priority to customers who may need an offer.
     if traffic_level == "Low":
         if customer["purchase_frequency"] == "Low":
             score += 2
         if customer["discount_sensitivity"] == "High":
             score += 2
 
-    # Urgent products with larger stock need faster attention.
-    if product["expiry_urgency"] in ["Critical", "High"]:
-        if int(product["quantity"]) >= 20:
-            score += 2
+    if product["expiry_urgency"] in ["Highly Urgent", "High"] and int(product["quantity"]) >= 20:
+        score += 2
 
     return score
 
@@ -92,12 +91,11 @@ def has_existing_campaign(history_df, product_id, customer_id):
     active_rows = history_df["status"].astype(str) != "Cancelled"
     same_product = history_df["product_id"].astype(str) == str(product_id)
     same_customer = history_df["customer_id"].astype(str) == str(customer_id)
-
     return bool((active_rows & same_product & same_customer).any())
 
 
 def get_safe_discount(price, cost_price, target_percentage):
-    """Find a discount that never makes the selling price lower than cost."""
+    """Find the highest discount <= target_percentage keeping selling price >= cost."""
     if price <= 0 or price <= cost_price or target_percentage <= 0:
         return 0
 
@@ -106,174 +104,197 @@ def get_safe_discount(price, cost_price, target_percentage):
         int(((price - cost_price) / price) * 100)
     )
 
-    # Reduce the discount if rounding would put the price below cost.
+    # Verify after 2-decimal rounding so selling price never drops below cost.
     for discount in range(maximum_discount, -1, -1):
         selling_price = round(price * (1 - discount / 100), 2)
         if selling_price >= round(cost_price, 2):
             return discount
-
     return 0
 
 
-def decide_strategy(product, customer, traffic_level):
-    """Choose an offer and explain why it was selected."""
+def get_safe_bonus_points(price, cost_price, max_reward_cost_limit, urgency, loyalty):
+    """
+    Choose bonus loyalty points only if reward cost is within both
+    max_reward_cost_limit and the product's profit margin (no loss).
+    """
+    margin = round(float(price) - float(cost_price), 2)
+    limit = round(float(max_reward_cost_limit), 2)
+
+    if margin <= 0 or limit <= 0:
+        return 0, 0.0
+
+    # Preferred point tiers based on urgency and customer loyalty.
+    if urgency == "Highly Urgent" or loyalty in ["Gold", "Platinum"]:
+        candidate_points = [30, 20, 10]
+    else:
+        candidate_points = [20, 10]
+
+    for points in candidate_points:
+        reward_cost = round(points * LOYALTY_POINT_COST, 2)
+        if reward_cost <= limit and round(margin - reward_cost, 2) >= 0:
+            return points, reward_cost
+
+    return 0, 0.0
+
+
+def decide_strategy(
+    product,
+    customer,
+    traffic_level="Low",
+    max_reward_cost_limit=5.0
+):
+    """
+    Select the best profit-safe strategy:
+    1. Safe Discount
+    2. Bonus Loyalty Points (when discount is not safe)
+    3. Urgent Message Without Reward (when neither discount nor points is safe)
+    Returns: (strategy, discount_pct, bonus_points, reward_cost, units, reason)
+    """
     urgency = product["expiry_urgency"]
     days_left = int(product["days_left"])
     quantity = int(product["quantity"])
-    price = float(product["price"])
-    cost = float(product["cost_price"])
+    price = round(float(product["price"]), 2)
+    cost = round(float(product["cost_price"]), 2)
 
     frequency = customer["purchase_frequency"]
     loyalty = customer["loyalty_tier"]
     sensitivity = customer["discount_sensitivity"]
 
-    safe_discount = get_safe_discount(price, cost, 100)
-
     customer_info = (
-        f"{customer['customer_name']} has {loyalty} loyalty, "
-        f"{frequency} purchase frequency, and {sensitivity} discount sensitivity"
+        f"{customer['customer_name']} ({loyalty} loyalty, "
+        f"{frequency} frequency, {sensitivity} sensitivity)"
     )
     product_info = (
-        f"{product['product_name']} has {urgency} urgency, "
-        f"{days_left} day(s) left, and {quantity} unit(s) in stock"
+        f"{product['product_name']} ({urgency}, {days_left} day(s) left, "
+        f"{quantity} unit(s) in stock)"
     )
 
-    # Explain how the current store traffic affects the decision.
     if traffic_level == "Low":
-        traffic_reason = "Low store traffic makes an extra customer offer useful."
+        traffic_note = "Low store traffic supports an extra incentive."
     elif traffic_level == "High":
-        traffic_reason = "Store traffic is high, so a large discount is less necessary."
+        traffic_note = "High store traffic reduces the need for deep discounts."
     else:
-        traffic_reason = "Store traffic is normal."
+        traffic_note = "Store traffic is normal."
 
-    # Do not offer a discount when there is almost no profit margin.
-    if safe_discount < 5:
-        return (
-            "Notification without discount", 0, 1,
-            f"{product_info}. {customer_info}. The profit margin is too small "
-            f"for a safe discount. {traffic_reason}"
-        )
+    # Check maximum possible discount without selling below cost price.
+    max_safe_discount = get_safe_discount(price, cost, 100)
 
-    # Frequent loyal customers may buy without a discount.
-    if loyalty in ["Gold", "Platinum"] and frequency == "High" and sensitivity == "Low":
-        return (
-            "Notification without discount", 0, 1,
-            f"{customer_info}. A reminder may be enough without reducing profit. "
-            f"{product_info}. {traffic_reason}"
-        )
+    # Strategy 1: Safe Discount (only when at least a 5% discount is safe).
+    if max_safe_discount >= 5:
+        base_target = {"Highly Urgent": 15, "High": 10, "Medium": 6}.get(urgency, 6)
 
-    # Avoid large discounts when only a few units remain.
-    if quantity < 10:
         if sensitivity == "High":
-            discount = get_safe_discount(price, cost, 8)
-            return (
-                "Small discount", discount, 1,
-                f"{product_info}. {customer_info}. A small offer may encourage a purchase. "
-                f"{traffic_reason}"
+            base_target += 5
+        elif sensitivity == "Medium":
+            base_target += 2
+        else:
+            base_target -= 4
+
+        if loyalty in ["Gold", "Platinum"] and frequency == "High" and sensitivity == "Low":
+            base_target = min(base_target, 6)
+
+        if quantity < 10:
+            base_target = min(base_target, 8)
+        elif quantity >= 25 and urgency == "Highly Urgent" and sensitivity == "High":
+            base_target += 5
+
+        if traffic_level == "Low":
+            base_target += 2
+        elif traffic_level == "High":
+            base_target -= 2
+
+        target_discount = max(5, min(25, base_target))
+        safe_discount = get_safe_discount(price, cost, target_discount)
+
+        if safe_discount >= 5:
+            units = 2 if (quantity >= 25 and urgency in ["Highly Urgent", "High"]) else 1
+            reason = (
+                f"Selected Safe Discount ({safe_discount}%): {product_info} has sufficient margin "
+                f"(Price ₹{price:.2f} vs Cost ₹{cost:.2f}, max safe {max_safe_discount}%). "
+                f"Tailored for {customer_info}. {traffic_note}"
             )
+            return ("Safe Discount", safe_discount, 0, 0.0, units, reason)
 
-        return (
-            "Notification without discount", 0, 1,
-            f"{product_info}. Low stock does not require a large discount. "
-            f"{customer_info}. {traffic_reason}"
-        )
-
-    # Offer a bundle when there is urgent expiry and enough stock.
-    if quantity >= 25 and urgency in ["Critical", "High"] and safe_discount >= 15:
-        discount = get_safe_discount(price, cost, 15)
-        return (
-            "Special offer", discount, 2,
-            f"{product_info}. A two-unit offer can help move more stock. "
-            f"{customer_info}. {traffic_reason}"
-        )
-
-    # Use a stronger discount for urgent products and highly price-sensitive customers.
-    if urgency == "Critical" and quantity >= 20 and sensitivity == "High":
-        discount = get_safe_discount(price, cost, 25)
-        return (
-            "High discount", discount, 1,
-            f"{product_info}. {customer_info}. A stronger offer may help clear urgent stock. "
-            f"{traffic_reason}"
-        )
-
-    # Use a medium discount for urgent stock when the customer may respond to an offer.
-    if urgency in ["Critical", "High"] and (
-        sensitivity in ["High", "Medium"] or loyalty == "Bronze"
-    ):
-        discount = get_safe_discount(price, cost, 15)
-        if discount >= 10:
-            return (
-                "Medium discount", discount, 1,
-                f"{product_info}. {customer_info}. A medium offer balances urgency and profit. "
-                f"{traffic_reason}"
-            )
-
-    # Use a small offer when a larger discount is not necessary.
-    discount = get_safe_discount(price, cost, 8)
-
-    return (
-        "Small discount", discount, 1,
-        f"{product_info}. {customer_info}. A small offer is sufficient. "
-        f"{traffic_reason}"
+    # Strategy 2: Bonus Loyalty Points (checked when discount is not safe).
+    bonus_points, reward_cost = get_safe_bonus_points(
+        price, cost, max_reward_cost_limit, urgency, loyalty
     )
+    if bonus_points > 0:
+        reason = (
+            f"Selected Bonus Loyalty Points ({bonus_points} pts, est. reward cost ₹{reward_cost:.2f}): "
+            f"A percentage discount is not safe on {product_info} (Price ₹{price:.2f} vs Cost ₹{cost:.2f}), "
+            f"but {bonus_points} bonus points stay within the ₹{float(max_reward_cost_limit):.2f} reward limit "
+            f"without causing a loss for {customer_info}."
+        )
+        return ("Bonus Loyalty Points", 0, bonus_points, reward_cost, 1, reason)
+
+    # Strategy 3: Urgent Message Without Reward (when neither discount nor points is safe).
+    reason = (
+        f"Selected Urgent Message Without Reward: Margin on {product_info} "
+        f"(Price ₹{price:.2f} vs Cost ₹{cost:.2f}) is too small for a safe discount or bonus points "
+        f"within the ₹{float(max_reward_cost_limit):.2f} limit. Sent a zero-cost urgent alert to {customer_info}."
+    )
+    return ("Urgent Message Without Reward", 0, 0, 0.0, 1, reason)
 
 
-def generate_campaign_message(product, customer, strategy, discount_percentage):
-    """Create a message preview inside the app. No message is sent externally."""
+def generate_campaign_message(
+    product,
+    customer,
+    strategy,
+    discount_percentage=0,
+    bonus_points=0,
+    include_expiry_date=False
+):
+    """Create a personalized in-app campaign message without forcing expiry dates."""
     first_name = str(customer["customer_name"]).split()[0]
     product_name = product["product_name"]
-    category = product["category"]
-    price = float(product["price"])
-
+    price = round(float(product["price"]), 2)
     selling_price = round(price * (1 - discount_percentage / 100), 2)
+    urgency_tag = "today" if product.get("expiry_urgency") == "Highly Urgent" else "soon"
+    expiry_note = f" (best before {product['expiry_date']})" if include_expiry_date and product.get("expiry_date") else ""
 
-    if strategy == "Notification without discount":
+    if strategy == "Safe Discount":
         return (
-            f"Hello {first_name}! Your preferred {category} product, "
-            f"{product_name}, is available at ₹{price:.2f}. "
-            "Please visit the store soon."
+            f"Hi {first_name}! Grab {product_name}{expiry_note} at {discount_percentage}% off — "
+            f"now ₹{selling_price:.2f} instead of ₹{price:.2f}. Visit our store {urgency_tag} before stocks run out!"
         )
 
-    if strategy == "Special offer":
+    if strategy == "Bonus Loyalty Points":
         return (
-            f"Hello {first_name}! Special offer on {product_name}: "
-            f"Buy 2 units and get {discount_percentage}% off each. "
-            f"Offer price: ₹{selling_price:.2f} per unit."
+            f"Hi {first_name}! Pick up fresh {product_name}{expiry_note} at ₹{price:.2f} and earn "
+            f"{bonus_points} bonus loyalty points on your purchase. Stop by {urgency_tag}!"
         )
 
     return (
-        f"Hello {first_name}! Enjoy {discount_percentage}% off "
-        f"{product_name}. Now ₹{selling_price:.2f} instead of ₹{price:.2f}. "
-        "Visit the store before the offer ends."
+        f"Hi {first_name}! Fresh {product_name}{expiry_note} is available in limited stock at ₹{price:.2f}. "
+        f"Visit our store {urgency_tag} before this batch sells out!"
     )
 
 
 def run_campaign_agent(
     expiry_window_days=7,
     max_customers_per_product=2,
-    traffic_level="Low"
+    traffic_level="Low",
+    max_reward_cost_limit=5.0
 ):
-    """Run the complete process: scan, match, decide, and save campaigns."""
-
+    """Run the complete workflow: scan, match, choose profit-safe offer, and save history."""
     empty_result = {
         "expiry_window_days": expiry_window_days,
         "traffic_level": traffic_level,
+        "max_reward_cost_limit": round(float(max_reward_cost_limit), 2),
         "expiring_products_found": 0,
         "new_campaigns_created": 0,
         "duplicates_skipped": 0,
         "new_campaigns": []
     }
 
-    # Do not run until both CSV files have been uploaded.
     if not datasets_ready():
         return empty_result
 
     inventory_df, customers_df, history_df = load_data()
-
     if inventory_df.empty or customers_df.empty:
         return empty_result
 
-    # Find products that match the selected expiry window.
     expiring_products = scan_inventory(inventory_df, expiry_window_days)
 
     new_campaigns = []
@@ -282,17 +303,13 @@ def run_campaign_agent(
     next_number = get_next_campaign_number(history_df)
     today = date.today().strftime("%Y-%m-%d")
 
-    # Process each expiring product.
     for product in expiring_products:
-        # Score customers using the selected traffic level.
         category = str(product["category"]).strip().lower()
         matching_customers = customers_df[
-            customers_df["preferred_category"].astype(str).str.strip().str.lower()
-            == category
+            customers_df["preferred_category"].astype(str).str.strip().str.lower() == category
         ].copy()
 
         candidates = []
-
         for _, row in matching_customers.iterrows():
             customer = row.to_dict()
             customer["match_score"] = calculate_customer_match_score(
@@ -300,49 +317,45 @@ def run_campaign_agent(
             )
             candidates.append(customer)
 
-        candidates.sort(
-            key=lambda customer: customer["match_score"], reverse=True
-        )
+        candidates.sort(key=lambda c: c["match_score"], reverse=True)
 
         selected_customers = []
-
-        # Inspect only the top max_customers_per_product matches so repeated clicks do not dig lower.
         for customer in candidates[:max_customers_per_product]:
             pair = (str(product["product_id"]), str(customer["customer_id"]))
-
             if pair in seen_pairs or has_existing_campaign(
                 history_df, product["product_id"], customer["customer_id"]
             ):
                 duplicates_skipped += 1
                 continue
-
             selected_customers.append(customer)
             seen_pairs.add(pair)
 
-        # Create a campaign for each selected customer.
         for customer in selected_customers:
-            strategy, discount, units, reason = decide_strategy(
-                product, customer, traffic_level
+            strategy, discount, bonus_pts, reward_cost, units, reason = decide_strategy(
+                product, customer, traffic_level, max_reward_cost_limit
             )
 
-            # Never estimate more units than the available stock.
             units = min(units, int(product["quantity"]))
-
             original_price = round(float(product["price"]), 2)
             cost_price = round(float(product["cost_price"]), 2)
-            selling_price = round(
-                original_price * (1 - discount / 100), 2
-            )
+            selling_price = round(original_price * (1 - discount / 100), 2)
+            total_reward_cost = round(reward_cost * units, 2)
+            expected_profit = round(((selling_price - cost_price) * units) - total_reward_cost, 2)
 
-            # Final safety check: selling price must not be below cost.
-            if selling_price < cost_price:
-                strategy = "Notification without discount"
+            # Final profit-protection safety check: never create an estimated loss.
+            if selling_price < cost_price or expected_profit < 0:
+                strategy = "Urgent Message Without Reward"
                 discount = 0
+                bonus_pts = 0
+                total_reward_cost = 0.0
                 units = 1
                 selling_price = original_price
+                expected_profit = round(original_price - cost_price, 2)
 
+            # Include expiry date only on Highly Urgent items when useful (never mandatory).
+            include_date = (product["expiry_urgency"] == "Highly Urgent") and (units == 1)
             message = generate_campaign_message(
-                product, customer, strategy, discount
+                product, customer, strategy, discount, bonus_pts, include_expiry_date=include_date
             )
 
             new_campaigns.append({
@@ -350,33 +363,33 @@ def run_campaign_agent(
                 "campaign_date": today,
                 "product_id": product["product_id"],
                 "product_name": product["product_name"],
+                "expiry_date": str(product.get("expiry_date", "")),
                 "customer_id": customer["customer_id"],
                 "customer_name": customer["customer_name"],
                 "expiry_urgency": product["expiry_urgency"],
                 "selected_strategy": strategy,
                 "discount_percentage": discount,
+                "bonus_points": bonus_pts,
+                "reward_cost": total_reward_cost,
                 "original_price": original_price,
                 "cost_price": cost_price,
                 "expected_selling_price": selling_price,
-                "expected_profit": round(
-                    (selling_price - cost_price) * units, 2
-                ),
+                "expected_profit": expected_profit,
                 "estimated_units": units,
                 "estimated_revenue": round(selling_price * units, 2),
                 "reason": reason,
                 "campaign_message": message,
                 "status": "Generated (In-App)"
             })
-
             next_number += 1
 
-    # Save only newly generated campaigns.
     if new_campaigns:
         save_campaign_records(new_campaigns)
 
     return {
         "expiry_window_days": expiry_window_days,
         "traffic_level": traffic_level,
+        "max_reward_cost_limit": round(float(max_reward_cost_limit), 2),
         "expiring_products_found": len(expiring_products),
         "new_campaigns_created": len(new_campaigns),
         "duplicates_skipped": duplicates_skipped,
