@@ -32,7 +32,7 @@ def apply_green_white_theme():
     st.markdown(
         """
         <style>
-        .stApp { background-color: #f8faf9; color: #1e293b; }
+        .stApp { background-color: #f4f6f5; color: #1e293b; }
         [data-testid="stSidebar"], [data-testid="collapsedControl"] { display: none; }
         .block-container { padding-top: 4.25rem !important; padding-bottom: 2rem; max-width: 1280px; }
         .header-banner {
@@ -43,9 +43,10 @@ def apply_green_white_theme():
         .header-banner h1 { color: white; margin: 0; font-size: 1.65rem; }
         .header-banner p { color: #dcfce7; margin: 0.3rem 0 0; }
         div[data-testid="stMetric"] {
-            background: white; border: 1px solid #dcfce7;
+            background: #ffffff; border: 1px solid #e2e8f0;
             border-left: 4px solid #16a34a; padding: 0.85rem 1rem;
-            border-radius: 10px; min-height: 112px;
+            border-radius: 10px; min-height: 108px;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
         }
         div[data-testid="stMetricLabel"] p, div[data-testid="stMetricValue"] div {
             color: #1e293b !important;
@@ -75,22 +76,44 @@ def render_banner(title, subtitle):
 
 
 def compute_campaign_metrics(history_df):
-    """Calculate campaign totals, active campaigns, revenue, and profit."""
-    if history_df.empty:
+    """
+    Calculate campaign counts, estimated revenue/profit (active offers),
+    and actual revenue/profit (redeemed offers only; cancelled never count).
+    """
+    if history_df is None or history_df.empty:
         return {
-            "total": 0, "active": 0,
-            "revenue": 0.0, "profit": 0.0
+            "total": 0,
+            "active": 0,
+            "approved": 0,
+            "generated": 0,
+            "redeemed": 0,
+            "cancelled": 0,
+            "revenue": 0.0,
+            "profit": 0.0,
+            "actual_revenue": 0.0,
+            "actual_profit": 0.0,
         }
 
-    active = history_df[
-        history_df["status"].astype(str) != "Cancelled"
-    ]
+    statuses = history_df["status"].astype(str).str.strip()
+    active = history_df[statuses != "Cancelled"]
+    redeemed = history_df[statuses == "Redeemed"]
+
+    est_rev = pd.to_numeric(active["estimated_revenue"], errors="coerce").fillna(0.0).sum()
+    est_prof = pd.to_numeric(active["expected_profit"], errors="coerce").fillna(0.0).sum()
+    act_rev = pd.to_numeric(redeemed["estimated_revenue"], errors="coerce").fillna(0.0).sum()
+    act_prof = pd.to_numeric(redeemed["expected_profit"], errors="coerce").fillna(0.0).sum()
 
     return {
-        "total": len(history_df),
-        "active": len(active),
-        "revenue": round(active["estimated_revenue"].sum(), 2),
-        "profit": round(active["expected_profit"].sum(), 2)
+        "total": int(len(history_df)),
+        "active": int(len(active)),
+        "approved": int((statuses == "Approved").sum()),
+        "generated": int((statuses == "Generated (In-App)").sum()),
+        "redeemed": int((statuses == "Redeemed").sum()),
+        "cancelled": int((statuses == "Cancelled").sum()),
+        "revenue": round(float(est_rev), 2),
+        "profit": round(float(est_prof), 2),
+        "actual_revenue": round(float(act_rev), 2),
+        "actual_profit": round(float(act_prof), 2),
     }
 
 
@@ -114,32 +137,39 @@ def add_offer_display_column(df):
 
 
 def render_strategy_summary(history_df):
-    """Show campaign totals grouped by strategy."""
-    if history_df.empty:
+    """Show active campaign totals grouped by selected discount strategy."""
+    if history_df is None or history_df.empty:
         st.info("No campaigns have been generated yet.")
         return
 
-    active = history_df[
-        history_df["status"].astype(str) != "Cancelled"
-    ]
-
+    active = history_df[history_df["status"].astype(str) != "Cancelled"].copy()
     if active.empty:
         st.info("There are no active campaigns.")
         return
 
     summary = active.groupby("selected_strategy", as_index=False).agg(
-        Campaigns=("campaign_id", "count"),
+        Number_of_Campaigns=("campaign_id", "count"),
         Average_Discount=("discount_percentage", "mean"),
-        Total_Bonus_Points=("bonus_points", "sum"),
         Estimated_Revenue=("estimated_revenue", "sum"),
         Estimated_Profit=("expected_profit", "sum")
-    )
+    ).rename(columns={"selected_strategy": "Selected Discount Strategy"})
 
     summary["Average_Discount"] = summary["Average_Discount"].round(1)
     summary["Estimated_Revenue"] = summary["Estimated_Revenue"].round(2)
     summary["Estimated_Profit"] = summary["Estimated_Profit"].round(2)
 
-    st.dataframe(summary, width="stretch", hide_index=True)
+    st.dataframe(
+        summary,
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "Selected Discount Strategy": st.column_config.TextColumn("Selected Discount Strategy"),
+            "Number_of_Campaigns": st.column_config.NumberColumn("Number of Campaigns", format="%d"),
+            "Average_Discount": st.column_config.NumberColumn("Average Discount", format="%.1f%%"),
+            "Estimated_Revenue": st.column_config.NumberColumn("Estimated Revenue", format="₹%.2f"),
+            "Estimated_Profit": st.column_config.NumberColumn("Estimated Profit", format="₹%.2f"),
+        }
+    )
 
 
 def render_campaign_details(campaign_df, limit=12):
@@ -289,8 +319,45 @@ def page_upload_files(inventory_df, customers_df):
         st.rerun()
 
 
+def _build_customer_segment_map(customers_df):
+    """Map customer_id to a readable customer segment label."""
+    if customers_df is None or customers_df.empty:
+        return {}
+
+    segments = {}
+    for _, row in customers_df.iterrows():
+        cid = str(row.get("customer_id", "")).strip()
+        tier = str(row.get("loyalty_tier", "Standard")).strip()
+        freq = str(row.get("purchase_frequency", "Medium")).strip()
+        sens = str(row.get("discount_sensitivity", "Medium")).strip()
+        segments[cid] = f"{tier} | {freq} Freq | {sens} Sens"
+    return segments
+
+
+def _render_expiry_alert_section(title, df_slice):
+    """Display one expiry alert bucket as a clean table without charts."""
+    st.markdown(f"**{title} ({len(df_slice)})**")
+    if df_slice.empty:
+        st.caption("No products in this expiry window.")
+        return
+
+    alert_cols = ["product_name", "category", "quantity", "expiry_date", "expiry_urgency"]
+    st.dataframe(
+        df_slice[alert_cols].sort_values(["expiry_date", "quantity"], ascending=[True, False]),
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "product_name": st.column_config.TextColumn("Product Name"),
+            "category": st.column_config.TextColumn("Category"),
+            "quantity": st.column_config.NumberColumn("Available Quantity", format="%d"),
+            "expiry_date": st.column_config.TextColumn("Expiry Date"),
+            "expiry_urgency": st.column_config.TextColumn("Expiry Status"),
+        }
+    )
+
+
 def page_dashboard(inventory_df, customers_df, history_df):
-    """Show store inventory, expiry, and campaign summary."""
+    """Clean, chart-free retail analytics dashboard."""
     render_banner(
         "🌿 Retail Expiry Campaigner",
         "Smart retail assistant for reducing expiry waste and protecting store profit."
@@ -298,64 +365,125 @@ def page_dashboard(inventory_df, customers_df, history_df):
     if "upload_success_msg" in st.session_state:
         st.success(st.session_state.pop("upload_success_msg"))
 
-    enriched = enrich_inventory_with_expiry(inventory_df)
+    safe_inv = inventory_df.copy() if inventory_df is not None else pd.DataFrame()
+    if not safe_inv.empty:
+        safe_inv["quantity"] = pd.to_numeric(safe_inv["quantity"], errors="coerce").fillna(0).astype(int)
+        enriched = enrich_inventory_with_expiry(safe_inv)
+    else:
+        enriched = pd.DataFrame(columns=["product_name", "category", "quantity", "expiry_date", "days_left", "expiry_urgency"])
 
-    # Count products with stock that expire within seven days.
-    nearing = enriched[
-        (enriched["quantity"] > 0)
-        & (enriched["days_left"] >= 0)
-        & (enriched["days_left"] <= 7)
-    ]
+    # Expiry alert groups (safe against empty datasets).
+    in_stock = enriched[enriched["quantity"] > 0] if not enriched.empty else enriched
+    expiring_today = in_stock[in_stock["days_left"] == 0]
+    expiring_3_days = in_stock[(in_stock["days_left"] >= 1) & (in_stock["days_left"] <= 3)]
+    expiring_7_days = in_stock[(in_stock["days_left"] >= 4) & (in_stock["days_left"] <= 7)]
+    already_expired = enriched[enriched["days_left"] < 0] if not enriched.empty else enriched
+    expiring_soon = in_stock[(in_stock["days_left"] >= 0) & (in_stock["days_left"] <= 7)]
 
-    # Count products with stock that expire within one day (highly urgent).
-    critical = enriched[
-        (enriched["quantity"] > 0)
-        & (enriched["days_left"] >= 0)
-        & (enriched["days_left"] <= 1)
-    ]
-
+    total_qty = int(enriched["quantity"].sum()) if not enriched.empty else 0
     metrics = compute_campaign_metrics(history_df)
 
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Total Products", len(inventory_df))
-    c2.metric("Nearing Expiry (≤7 days)", len(nearing))
-    c3.metric("Highly Urgent (≤1 day)", len(critical))
-    c4.metric("Total Customers", len(customers_df))
-    c5.metric("Campaigns Generated", metrics["total"], f"{metrics['active']} active")
+    # 1. Key Performance Metrics
+    st.subheader("Key Performance Metrics")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Total Products", int(len(safe_inv)))
+    m2.metric("Total Inventory Quantity", total_qty)
+    m3.metric("Products Expiring Soon", int(len(expiring_soon)))
 
-    st.subheader("Store Overview")
-    left, right = st.columns(2)
+    m4, m5, m6 = st.columns(3)
+    m4.metric("Expired Products", int(len(already_expired)))
+    m5.metric("Active Campaigns", metrics["active"])
+    m6.metric(
+        "Estimated Revenue",
+        f"₹{metrics['revenue']:,.2f}",
+        f"Actual (Redeemed): ₹{metrics['actual_revenue']:,.2f}"
+    )
+    st.caption(
+        f"Estimated Profit (Active): ₹{metrics['profit']:,.2f} | "
+        f"Actual Profit (Redeemed): ₹{metrics['actual_profit']:,.2f} — "
+        "Cancelled campaigns are excluded from both estimated and actual totals."
+    )
 
-    with left:
-        st.write("**Inventory Expiry Status**")
-        counts = enriched["expiry_urgency"].value_counts().reindex(
-            ["Highly Urgent", "High", "Medium", "Low", "Expired"], fill_value=0
-        )
-        st.bar_chart(counts, color="#16a34a")
+    st.divider()
 
-    with right:
-        st.write("**Campaign Strategy Breakdown**")
-        if history_df.empty:
-            st.info("Generate your first campaign from the AI Campaign Agent page.")
-        else:
-            st.bar_chart(history_df["selected_strategy"].value_counts())
+    # 2. Expiry Alerts (4 separate sections, zero charts)
+    st.subheader("Expiry Alerts")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        _render_expiry_alert_section("Expiring Today", expiring_today)
+        _render_expiry_alert_section("Expiring Within 7 Days (4–7d)", expiring_7_days)
+    with col_b:
+        _render_expiry_alert_section("Expiring Within 3 Days (1–3d)", expiring_3_days)
+        _render_expiry_alert_section("Already Expired", already_expired)
 
-    st.subheader("Products Nearing Expiry")
-    if nearing.empty:
-        st.success("No in-stock products are expiring within seven days.")
-    else:
-        columns = [
-            "product_name", "category", "quantity", "price",
-            "days_left", "expiry_urgency"
-        ]
-        st.dataframe(
-            nearing[columns].sort_values("days_left"),
-            width="stretch",
-            hide_index=True
-        )
+    st.divider()
 
-    st.subheader("Campaign Strategy Summary")
+    # 3. Campaign Summary
+    st.subheader("Campaign Summary")
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("Approved", metrics["approved"])
+    s2.metric("Generated (In-App)", metrics["generated"])
+    s3.metric("Redeemed", metrics["redeemed"])
+    s4.metric("Cancelled", metrics["cancelled"])
+
+    st.divider()
+
+    # 4. Strategy Summary
+    st.subheader("Strategy Summary")
     render_strategy_summary(history_df)
+
+    st.divider()
+
+    # 5. Campaign Details Table (searchable & readable)
+    st.subheader("Campaign Details")
+    if history_df is None or history_df.empty:
+        st.info("No campaigns have been generated yet. Run the AI Agent to populate campaign details.")
+        return
+
+    segment_map = _build_customer_segment_map(customers_df)
+    details = history_df.copy()
+    details["customer_segment"] = details["customer_id"].astype(str).map(segment_map).fillna("General Segment")
+    details["discount_percentage"] = pd.to_numeric(details["discount_percentage"], errors="coerce").fillna(0.0)
+    details["estimated_revenue"] = pd.to_numeric(details["estimated_revenue"], errors="coerce").fillna(0.0).round(2)
+    details["expected_profit"] = pd.to_numeric(details["expected_profit"], errors="coerce").fillna(0.0).round(2)
+
+    search_q = st.text_input(
+        "Search campaigns",
+        placeholder="Filter by product name, customer segment, strategy, or status...",
+        key="dashboard_campaign_search"
+    ).strip().lower()
+
+    if search_q:
+        mask = (
+            details["product_name"].astype(str).str.lower().str.contains(search_q, na=False)
+            | details["customer_segment"].astype(str).str.lower().str.contains(search_q, na=False)
+            | details["selected_strategy"].astype(str).str.lower().str.contains(search_q, na=False)
+            | details["status"].astype(str).str.lower().str.contains(search_q, na=False)
+        )
+        details = details[mask]
+
+    st.caption(f"Showing {len(details)} of {len(history_df)} campaign(s).")
+    if details.empty:
+        st.warning("No campaigns match your search.")
+        return
+
+    detail_cols = [
+        "product_name", "discount_percentage", "customer_segment",
+        "status", "estimated_revenue", "expected_profit"
+    ]
+    st.dataframe(
+        details[detail_cols].iloc[::-1],
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "product_name": st.column_config.TextColumn("Product Name"),
+            "discount_percentage": st.column_config.NumberColumn("Discount (%)", format="%.0f%%"),
+            "customer_segment": st.column_config.TextColumn("Target Customer Segment"),
+            "status": st.column_config.TextColumn("Campaign Status"),
+            "estimated_revenue": st.column_config.NumberColumn("Estimated Revenue", format="₹%.2f"),
+            "expected_profit": st.column_config.NumberColumn("Estimated Profit", format="₹%.2f"),
+        }
+    )
 
 
 def page_ai_agent():
@@ -561,33 +689,26 @@ def page_reports(inventory_df, history_df, last_run_result):
         )
 
     st.subheader("Campaign Summary")
-    p, q, r = st.columns(3)
-    p.metric("Campaigns Generated", metrics["total"])
+    p, q, r, s = st.columns(4)
+    p.metric("Active Campaigns", metrics["active"], f"{metrics['total']} total")
     q.metric("Estimated Revenue (Active)", f"₹{metrics['revenue']:,.2f}")
     r.metric("Estimated Profit (Active)", f"₹{metrics['profit']:,.2f}")
+    s.metric("Actual Revenue (Redeemed)", f"₹{metrics['actual_revenue']:,.2f}", f"Profit: ₹{metrics['actual_profit']:,.2f}")
 
     st.caption(
-        "Revenue and profit are estimates based on campaign offers. "
-        "They are not confirmed sales."
+        "Estimated figures cover active (non-cancelled) offers; actual figures include only Redeemed campaigns. "
+        "Cancelled campaigns contribute ₹0.00 to actual revenue and profit."
     )
 
-    st.subheader("Expiry and Strategy Charts")
-    left, right = st.columns(2)
-
-    with left:
-        st.write("**Products Nearing Expiry by Category (7 days)**")
-        if nearing_7_days.empty:
-            st.info("No products are nearing expiry.")
-        else:
-            category_counts = nearing_7_days.groupby("category")["product_id"].count()
-            st.bar_chart(category_counts, color="#16a34a")
-
-    with right:
-        st.write("**Campaign Strategies Selected**")
-        if history_df.empty:
-            st.info("No campaigns generated yet.")
-        else:
-            st.bar_chart(history_df["selected_strategy"].value_counts())
+    st.subheader("Category Expiry Breakdown (7 days)")
+    if nearing_7_days.empty:
+        st.info("No products are nearing expiry.")
+    else:
+        cat_tbl = nearing_7_days.groupby("category", as_index=False).agg(
+            Products=("product_id", "count"),
+            Total_Quantity=("quantity", "sum")
+        ).rename(columns={"category": "Category", "Total_Quantity": "Total Quantity"})
+        st.dataframe(cat_tbl, width="stretch", hide_index=True)
 
     st.subheader("Campaigns by Status")
     if history_df.empty:
